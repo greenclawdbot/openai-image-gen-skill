@@ -10,6 +10,8 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Optional
+import uuid
 
 
 def slugify(text: str) -> str:
@@ -83,46 +85,81 @@ def request_images(
     background: str = "",
     output_format: str = "",
     style: str = "",
-    ref_image_b64: str = "",
+    ref_image_path: str = "",
+    input_fidelity: str = "low",
 ) -> dict:
-    url = "https://api.openai.com/v1/images/generations"
-    args = {
-        "model": model,
-        "prompt": prompt,
-        "size": size,
-        "n": 1,
-    }
+    use_edits_endpoint = bool(ref_image_path)
 
-    # Reference image for style guidance (GPT image models only)
-    if model.startswith("gpt-image") and ref_image_b64:
-        args["reference_image"] = {"b64_json": ref_image_b64}
+    if use_edits_endpoint:
+        # Use /v1/images/edits for reference image support (GPT image models only)
+        if model.startswith("dall-e"):
+            raise ValueError("Reference images are only supported for GPT image models (gpt-image-1, gpt-image-1-mini, gpt-image-1.5)")
 
-    # Quality parameter - dall-e-2 doesn't accept this parameter
-    if model != "dall-e-2":
-        args["quality"] = quality
+        url = "https://api.openai.com/v1/images/edits"
 
-    # Note: response_format no longer supported by OpenAI Images API
-    # dall-e models now return URLs by default
+        # Read reference image
+        with open(ref_image_path, "rb") as f:
+            image_data = f.read()
+        image_b64 = base64.b64encode(image_data).decode("utf-8")
 
-    if model.startswith("gpt-image"):
+        # Build multipart form data
+        boundary = f"----WebKitFormBoundary{uuid.uuid4().hex}"
+
+        def encode_field(name: str, value: str) -> bytes:
+            return f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode("utf-8")
+
+        def encode_file_field(name: str, filename: str, content: bytes, mime: str = "image/png") -> bytes:
+            return f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n".encode("utf-8") + content + b"\r\n"
+
+        body = b""
+        body += encode_file_field("image", Path(ref_image_path).name, image_data)
+        body += encode_field("prompt", prompt)
+        body += encode_field("model", model)
+        body += encode_field("n", "1")
+        body += encode_field("size", size)
         if background:
-            args["background"] = background
+            body += encode_field("background", background)
         if output_format:
-            args["output_format"] = output_format
+            body += encode_field("output_format", output_format)
+        if input_fidelity:
+            body += encode_field("input_fidelity", input_fidelity)
+        body += f"--{boundary}--\r\n".encode("utf-8")
 
-    if model == "dall-e-3" and style:
-        args["style"] = style
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        }
+    else:
+        # Use /v1/images/generations
+        url = "https://api.openai.com/v1/images/generations"
+        args = {
+            "model": model,
+            "prompt": prompt,
+            "size": size,
+            "n": 1,
+        }
 
-    body = json.dumps(args).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        method="POST",
-        headers={
+        # Quality parameter - dall-e-2 doesn't accept this parameter
+        if model != "dall-e-2":
+            args["quality"] = quality
+
+        if model.startswith("gpt-image"):
+            if background:
+                args["background"] = background
+            if output_format:
+                args["output_format"] = output_format
+
+        if model == "dall-e-3" and style:
+            args["style"] = style
+
+        body = json.dumps(args).encode("utf-8")
+        headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
-        },
-        data=body,
-    )
+        }
+
+    req = urllib.request.Request(url, method="POST", headers=headers, data=body)
+
     try:
         with urllib.request.urlopen(req, timeout=300) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -176,6 +213,7 @@ def main() -> int:
     ap.add_argument("--output-format", default="", help="Output format (GPT models only): png, jpeg, or webp.")
     ap.add_argument("--style", default="", help="Image style (dall-e-3 only): vivid or natural.")
     ap.add_argument("--ref-image", default="", help="Path to a reference image for style guidance (GPT image models only).")
+    ap.add_argument("--input-fidelity", default="low", help="How much to match reference image style: high or low (GPT image models only).")
     ap.add_argument("--out-dir", default="", help="Output directory (default: ./tmp/openai-image-gen-<ts>).")
     args = ap.parse_args()
 
@@ -184,20 +222,19 @@ def main() -> int:
         print("Missing OPENAI_API_KEY", file=sys.stderr)
         return 2
 
+    # Validate reference image
+    ref_image_path = ""
+    if args.ref_image:
+        ref_path = Path(args.ref_image).expanduser()
+        if ref_path.is_file():
+            ref_image_path = str(ref_path)
+        else:
+            print(f"Warning: Reference image not found: {ref_path}", file=sys.stderr)
+
     # Apply model-specific defaults if not specified
     default_size, default_quality = get_model_defaults(args.model)
     size = args.size or default_size
     quality = args.quality or default_quality
-
-    # Load and encode reference image if provided
-    ref_image_b64 = ""
-    if args.ref_image:
-        ref_path = Path(args.ref_image).expanduser()
-        if ref_path.is_file():
-            with open(ref_path, "rb") as f:
-                ref_image_b64 = base64.b64encode(f.read()).decode("utf-8")
-        else:
-            print(f"Warning: Reference image not found: {ref_path}", file=sys.stderr)
 
     count = args.count
     if args.model == "dall-e-3" and count > 1:
@@ -227,7 +264,8 @@ def main() -> int:
             args.background,
             args.output_format,
             args.style,
-            ref_image_b64,
+            ref_image_path,
+            args.input_fidelity,
         )
         data = res.get("data", [{}])[0]
         image_b64 = data.get("b64_json")
